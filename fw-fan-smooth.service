@@ -1,0 +1,16 @@
+[Unit]
+Description=Smoothed fan control with hysteresis (Framework EC)
+After=systemd-modules-load.service
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/bin/fw-fan-smooth
+# Whatever happens to the daemon, hand the fan back to the EC.
+ExecStopPost=/bin/sh -c 'for d in /sys/class/hwmon/hwmon*; do [ "$(cat $d/name)" = cros_ec ] && echo 2 > $d/pwm1_enable; done; true'
+Restart=always
+RestartSec=2
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

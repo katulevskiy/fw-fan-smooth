@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""fw-fan-smooth: smoothed fan control with hysteresis for Framework laptops.
+
+Drives the fan through the kernel's cros_ec hwmon device (pwm1 / pwm1_enable):
+
+- The CPU temperature is smoothed (rises in ~4 s, falls in ~12 s), so 1-2 s
+  turbo spikes don't rev the fan up and down.
+- "Boost" turns on when the smoothed CPU temp reaches ON_AT and stays on until
+  it falls back to OFF_AT (hysteresis), with a linear curve in between.
+- The board sensors (memory, battery, chassis) keep the EC's own fan table as a
+  floor, read from `framework_tool --thermalget` at startup.
+- Duty changes are rate-limited so the fan glides instead of stepping.
+- On exit, crash, or repeated sensor failures the fan goes back to the EC's
+  automatic control.
+
+Settings can be overridden in /etc/fw-fan-smooth.conf (KEY = value).
+Run with --dry-run to print what it would do without touching the fan.
+"""
+import glob
+import math
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+CONFIG_PATH = "/etc/fw-fan-smooth.conf"
+
+# ---- defaults (override in /etc/fw-fan-smooth.conf) -------------------------
+CFG = {
+    "TICK": 1.0,            # seconds between updates
+    "TAU_UP": 4.0,          # smoothing time constant while CPU temp rises (s)
+    "TAU_DOWN": 12.0,       # smoothing time constant while it falls (s)
+    "ON_AT": 90.0,          # smoothed CPU temp that turns boost on
+    "OFF_AT": 80.0,         # boost stays on until smoothed CPU temp drops to this
+    "BOOST_MIN": 45.0,      # duty % while boosting, at OFF_AT
+    "BOOST_FULL_AT": 100.0, # smoothed CPU temp where boost reaches 100 %
+    "SLEW_UP": 3.0,         # max duty increase, % per second
+    "SLEW_DOWN": 1.0,       # max duty decrease, % per second
+    "PANIC_RAW": 104.0,     # raw CPU temp that forces 100 % immediately
+    "CPU_SENSOR": "auto",   # EC sensor label, "coretemp", "k10temp" or "auto"
+    # Board-sensor floor. "auto" reads the EC fan table via framework_tool.
+    # Or list it yourself: "local_f75397@4c:40:75, ddr_f75303@4d:40:50"
+    "BASELINE": "auto",
+}
+EC_CPU_LABELS = ("peci-temp", "cpu@4c", "apu@4c")
+# -----------------------------------------------------------------------------
+
+DRY = "--dry-run" in sys.argv
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def load_config():
+    try:
+        lines = open(CONFIG_PATH).read().splitlines()
+    except FileNotFoundError:
+        return
+    for line in lines:
+        line = line.split("#", 1)[0].strip()
+        if not line or "=" not in line:
+            continue
+        key, val = (s.strip() for s in line.split("=", 1))
+        key = key.upper()
+        if key not in CFG:
+            log(f"config: unknown key {key}, ignored")
+        elif isinstance(CFG[key], float):
+            CFG[key] = float(val)
+        else:
+            CFG[key] = val.strip("\"'")
+
+
+def rd(path):
+    with open(path) as f:
+        return f.read().strip()
+
+
+def find_hwmon(name):
+    for d in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        try:
+            if rd(f"{d}/name") == name:
+                return d
+        except OSError:
+            pass
+    return None
+
+
+def ec_sensors(hw):
+    out = {}
+    for lbl in glob.glob(f"{hw}/temp*_label"):
+        out[rd(lbl)] = lbl.replace("_label", "_input")
+    return out
+
+
+def pick_cpu_sensor(sensors):
+    """Return (label, path) of the CPU temperature to follow."""
+    want = CFG["CPU_SENSOR"]
+    if want not in ("auto", "coretemp", "k10temp"):
+        if want not in sensors:
+            sys.exit(f"CPU_SENSOR {want!r} is not an EC sensor: {sorted(sensors)}")
+        return want, sensors[want]
+    if want == "auto":
+        for lbl in EC_CPU_LABELS:
+            if lbl in sensors:
+                return lbl, sensors[lbl]
+    for drv in (("coretemp", "k10temp") if want == "auto" else (want,)):
+        d = find_hwmon(drv)
+        if d:
+            return drv, f"{d}/temp1_input"  # Package id 0 / Tctl
+    sys.exit("no CPU temperature sensor found; set CPU_SENSOR in " + CONFIG_PATH)
+
+
+def ec_fan_table():
+    """Parse `framework_tool --thermalget` into {label: (fan_off, fan_max)}."""
+    tool = shutil.which("framework_tool")
+    if not tool:
+        sys.exit("framework_tool not found (needed to read the EC fan table); "
+                 "install it, or set BASELINE in " + CONFIG_PATH)
+    res = subprocess.run([tool, "--thermalget"], capture_output=True,
+                         text=True, timeout=30)
+    table = {}
+    for line in res.stdout.splitlines():
+        # idx warn high halt fan_off fan_max name
+        m = re.match(r"\s*\d+\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)", line)
+        if m and m.group(4).isdigit() and m.group(5).isdigit():
+            lo, hi = int(m.group(4)), int(m.group(5))
+            if 0 < lo < hi:
+                table[m.group(6)] = (lo, hi)
+    if not table:
+        sys.exit("could not read the EC fan table from framework_tool "
+                 f"--thermalget:\n{res.stdout}{res.stderr}")
+    return table
+
+
+def parse_baseline(spec):
+    table = {}
+    for item in spec.split(","):
+        item = item.strip()
+        if item:
+            name, lo, hi = item.rsplit(":", 2)
+            table[name.strip()] = (float(lo), float(hi))
+    return table
+
+
+def ramp(t, lo, hi):
+    return max(0.0, min(100.0, (t - lo) / (hi - lo) * 100.0))
+
+
+class Fan:
+    def __init__(self, hw):
+        self.hw = hw
+
+    def wr(self, name, val):
+        if not DRY:
+            with open(f"{self.hw}/{name}", "w") as f:
+                f.write(str(val))
+
+    def auto(self):
+        try:
+            self.wr("pwm1_enable", 2)
+        except OSError:
+            pass
+
+
+def main():
+    load_config()
+    hw = find_hwmon("cros_ec")
+    if not hw or not glob.glob(f"{hw}/pwm1_enable"):
+        sys.exit("cros_ec hwmon with pwm1/pwm1_enable not found; needs a kernel "
+                 "whose cros_ec_hwmon driver supports fan control")
+    sensors = ec_sensors(hw)
+    cpu_label, cpu_path = pick_cpu_sensor(sensors)
+    table = (ec_fan_table() if CFG["BASELINE"] == "auto"
+             else parse_baseline(CFG["BASELINE"]))
+    baseline = {k: v for k, v in table.items() if k in sensors and k != cpu_label}
+    fan = Fan(hw)
+
+    def stop(*_):
+        fan.auto()
+        log("fan handed back to EC automatic control")
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+
+    log(f"fw-fan-smooth: {hw}, cpu sensor {cpu_label}, boost on at "
+        f"{CFG['ON_AT']:g}C / off at {CFG['OFF_AT']:g}C"
+        f"{' (dry run)' if DRY else ''}")
+    log("baseline: " + ", ".join(f"{k} {lo:g}->{hi:g}C"
+                                 for k, (lo, hi) in sorted(baseline.items())))
+
+    try:
+        duty = float(rd(f"{hw}/pwm1")) * 100 / 255
+    except (OSError, ValueError):
+        duty = 50.0
+    ema, boost, temps, fails = None, False, {}, 0
+    last = time.monotonic()
+    try:
+        while True:
+            time.sleep(CFG["TICK"])
+            now = time.monotonic()
+            dt = min(max(now - last, 0.2), 5.0)  # clamp, e.g. after suspend
+            last = now
+
+            # The EC sometimes answers a read with ENODATA: keep the last value
+            # and only give up after a run of failed ticks.
+            ok = True
+            for k, p in list(((k, sensors[k]) for k in baseline)) + [(cpu_label, cpu_path)]:
+                try:
+                    temps[k] = int(rd(p)) / 1000
+                except (OSError, ValueError):
+                    ok = False
+            fails = 0 if ok else fails + 1
+            if fails >= 10 or cpu_label not in temps:
+                raise RuntimeError("sensor reads keep failing")
+            raw = temps[cpu_label]
+
+            if ema is None:
+                ema = raw
+            tau = CFG["TAU_UP"] if raw > ema else CFG["TAU_DOWN"]
+            ema += (raw - ema) * (1 - math.exp(-dt / tau))
+
+            if not boost and ema >= CFG["ON_AT"]:
+                boost = True
+                log(f"boost on  (cpu smoothed {ema:.1f}C)")
+            elif boost and ema <= CFG["OFF_AT"]:
+                boost = False
+                log(f"boost off (cpu smoothed {ema:.1f}C)")
+
+            want = max([ramp(temps[k], lo, hi) for k, (lo, hi) in baseline.items()
+                        if k in temps] + [0.0])
+            if boost:
+                span = CFG["BOOST_FULL_AT"] - CFG["OFF_AT"]
+                frac = max(0.0, min(1.0, (ema - CFG["OFF_AT"]) / span))
+                want = max(want, CFG["BOOST_MIN"] + (100 - CFG["BOOST_MIN"]) * frac)
+
+            if raw >= CFG["PANIC_RAW"]:
+                duty = 100.0
+            elif want > duty:
+                duty = min(want, duty + CFG["SLEW_UP"] * dt)
+            else:
+                duty = max(want, duty - CFG["SLEW_DOWN"] * dt)
+
+            pwm = round(duty * 255 / 100)
+            if DRY:
+                log(f"cpu {raw:5.1f} smoothed {ema:5.1f} boost={int(boost)} "
+                    f"want {want:5.1f}% duty {duty:5.1f}% "
+                    f"fan {rd(f'{hw}/fan1_input')} rpm")
+                continue
+            try:
+                if rd(f"{hw}/pwm1_enable") != "1":
+                    fan.wr("pwm1_enable", 1)
+                if abs(int(rd(f"{hw}/pwm1")) - pwm) > 2:
+                    fan.wr("pwm1", pwm)
+            except (OSError, ValueError):
+                pass  # transient EC hiccup; retried next tick
+    except Exception as e:  # any failure: give control back to the EC
+        fan.auto()
+        sys.exit(f"error: {e!r}; fan handed back to EC automatic control")
+
+
+if __name__ == "__main__":
+    main()

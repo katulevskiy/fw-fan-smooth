@@ -1,3 +1,5 @@
+![fw-fan-smooth](assets/banner.webp)
+
 # fw-fan-smooth
 
 Smoothed fan control with hysteresis for Framework laptops on Linux.
